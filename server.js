@@ -10,6 +10,7 @@ const { promisify } = require('util');
 const swaggerUi  = require('swagger-ui-express');
 const YAML       = require('yamljs');
 const { normalizeTabelogUrl, pickTabelogUrl } = require('./tabelog');
+const { createMonthlyUsage } = require('./usage');
 
 const gzipAsync = promisify(zlib.gzip);
 
@@ -155,6 +156,23 @@ const IP_LIMIT_PER_MIN = {
   photo       : envInt('LIMIT_PHOTO_PER_IP_MIN',       120),
 };
 
+// 月間の上限。Googleの月間無料枠に収めて、課金を発生させないための歯止め。
+// 周辺検索は1回で3種類（本体・Atmosphere・Contact）が課金され、後者の無料枠が月1,000回のため、実質の無料枠は1,000回。
+// 他は無料枠（写真1,000・詳細5,000・オートコンプリート10,000）に余裕を持たせた値。0で無効。
+const MONTHLY_LIMIT = {
+  nearby      : envInt('LIMIT_NEARBY_PER_MONTH',       1000),
+  details     : envInt('LIMIT_DETAILS_PER_MONTH',      4500),
+  autocomplete: envInt('LIMIT_AUTOCOMPLETE_PER_MONTH', 9000),
+  photo       : envInt('LIMIT_PHOTO_PER_MONTH',        1000),
+};
+// 月の区切りはGoogleの請求の暦（太平洋時間）にそろえる
+const MONTH_TZ = process.env.LIMIT_MONTH_TZ || 'America/Los_Angeles';
+
+// 費用削減のため、周辺検索の2ページ目と、一覧用の小さい写真（幅100以下）は出さない。
+// 元に戻すときはAzureのアプリ設定で 1 にする（再デプロイ不要）。
+const ALLOW_NEARBY_NEXT_PAGE = process.env.ALLOW_NEARBY_NEXT_PAGE === '1';
+const ALLOW_SMALL_PHOTOS = process.env.ALLOW_SMALL_PHOTOS === '1';
+
 const stats = { startedAt: new Date().toISOString(), hit: {}, miss: {}, skip: {}, upstream: {}, blocked: {} };
 const daily = { date: '', counts: {} };
 const ipWindows = new Map();
@@ -176,6 +194,13 @@ function clientIp(req) {
 
 /** Googleへ問い合わせてよいか判定し、許可する場合は回数を加算する */
 function allowUpstream(kind, ip) {
+  // 月間上限（再起動をまたいで数える）。無料枠を超えると課金されるため、最初に判定する
+  const monthlyMax = MONTHLY_LIMIT[kind];
+  if (monthlyMax && usage.count(kind) >= monthlyMax) {
+    inc(stats.blocked, `${kind}:monthly`);
+    return { ok: false, reason: 'monthly_limit' };
+  }
+
   const today = jstDate();
   if (daily.date !== today) {
     daily.date = today;
@@ -202,14 +227,16 @@ function allowUpstream(kind, ip) {
     w.count++;
   }
   daily.counts[kind] = (daily.counts[kind] || 0) + 1;
+  usage.tryConsume(kind, monthlyMax);
   inc(stats.upstream, kind);
-  console.log(`[upstream] ${kind} (today=${daily.counts[kind]})`);
+  console.log(`[upstream] ${kind} (today=${daily.counts[kind]}, month=${usage.count(kind)}/${monthlyMax || '無制限'})`);
   return { ok: true };
 }
 
 function sendLimited(res, reason) {
+  const retryAfter = reason === 'ip_limit' ? '60' : reason === 'monthly_limit' ? '86400' : '3600';
   return res
-    .set('Retry-After', reason === 'ip_limit' ? '60' : '3600')
+    .set('Retry-After', retryAfter)
     .status(429)
     .json({ error: 'rate_limited', reason });
 }
@@ -275,6 +302,11 @@ const storage = {
     + `boot=#${storage.bootCount} restoredFromPreviousRun=${storage.restoredFromPreviousRun} previousBoot=${storage.previousBootAt}`
     + (storage.error ? ` error=${storage.error}` : ''));
 })();
+
+// 月間の使用回数（再起動をまたいで残す）
+const usage = createMonthlyUsage({ file: path.join(DATA_DIR, 'usage_month.json'), tz: MONTH_TZ });
+console.log(`[limits] monthly=${JSON.stringify(MONTHLY_LIMIT)} tz=${MONTH_TZ} used=${JSON.stringify(usage.snapshot())} `
+  + `nextPage=${ALLOW_NEARBY_NEXT_PAGE} smallPhotos=${ALLOW_SMALL_PHOTOS}`);
 
 // ─────────────────────────────────────────
 //  写真キャッシュ設定
@@ -635,6 +667,12 @@ function withNextPageToken(cachedBody, cacheKey) {
 
 /** 2ページ目（pagetoken）の取得 */
 async function handleNearbyNextPage(req, res, token) {
+  // 2ページ目は取得しない（Googleへの問い合わせを1ページ目だけに抑える）
+  if (!ALLOW_NEARBY_NEXT_PAGE) {
+    inc(stats.skip, 'nearby:next_page');
+    return res.set('X-Cache', 'SKIP').json(EMPTY_NEARBY);
+  }
+
   // サーバー発行トークン: キャッシュ済みの2ページ目を返す（Googleは呼ばない）
   if (token.startsWith(SRV_TOKEN_PREFIX)) {
     const baseKey = decodeSrvToken(token);
@@ -720,7 +758,8 @@ app.get('/places/nearbysearch', async (req, res) => {
   const cached = cacheGet(cacheKey);
   if (cached) {
     inc(stats.hit, 'nearby');
-    return res.set('X-Cache', 'HIT').json(withNextPageToken(cached, cacheKey));
+    // 2ページ目を出さないときはトークンを付けない（アプリは2ページ目を要求しない）
+    return res.set('X-Cache', 'HIT').json(ALLOW_NEARBY_NEXT_PAGE ? withNextPageToken(cached, cacheKey) : cached);
   }
 
   inc(stats.miss, 'nearby');
@@ -742,6 +781,7 @@ app.get('/places/nearbysearch', async (req, res) => {
       if (body.next_page_token) rememberPageToken(body.next_page_token, cacheKey);
       schedulePersist('places:nearby:');
     }
+    if (!ALLOW_NEARBY_NEXT_PAGE) delete body.next_page_token;
     return res.status(status).set('X-Cache', 'MISS').json(body);
   } catch (err) {
     return res.status(500).json({ error: err.message });
@@ -881,6 +921,14 @@ app.get('/places/photo', async (req, res) => {
 
   // ファイル名: photo_reference の記号をアンダースコアに変換して安全なパスにする
   const mw       = String(normalizePhotoWidth(req.query.maxwidth));
+
+  // 一覧のサムネ用の小さい写真（幅100以下）は出さない。写真は詳細画面だけで表示する（Googleの写真は費用が大きい）。
+  // アプリは取得に失敗すると、丼のアイコンに切り替える。
+  if (!ALLOW_SMALL_PHOTOS && Number(mw) <= 100) {
+    inc(stats.skip, 'photo:small');
+    return res.status(404).json({ error: 'small_photo_disabled' });
+  }
+
   const safeRef  = photo_reference.replace(/[^a-zA-Z0-9_-]/g, '_');
   const cacheFile = path.join(PHOTO_CACHE_DIR, `${safeRef}_${mw}`);
 
@@ -1011,6 +1059,7 @@ app.get('/cache/stats', (req, res) => {
     count: cache.size,
     stats,
     today: { date: daily.date, upstream: daily.counts, limits: DAILY_LIMIT },
+    monthly: { ...usage.snapshot(), limits: MONTHLY_LIMIT, timezone: MONTH_TZ },
     storage,
     entries,
   });
