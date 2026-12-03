@@ -10,7 +10,7 @@ const { promisify } = require('util');
 const swaggerUi  = require('swagger-ui-express');
 const YAML       = require('yamljs');
 const { normalizeTabelogUrl, pickTabelogUrl } = require('./tabelog');
-const { createMonthlyUsage } = require('./usage');
+const { createMonthlyUsage, createDailyUsage } = require('./usage');
 
 const gzipAsync = promisify(zlib.gzip);
 
@@ -144,7 +144,7 @@ setInterval(cacheSweep, 10 * 60 * 1000).unref();
 //  ※ 0を指定した制限は無効。環境変数で調整できる（Azureのアプリ設定）。
 // ─────────────────────────────────────────
 const DAILY_LIMIT = {
-  nearby      : envInt('LIMIT_NEARBY_PER_DAY',       800),
+  nearby      : envInt('LIMIT_NEARBY_PER_DAY',       40),
   details     : envInt('LIMIT_DETAILS_PER_DAY',     2000),
   autocomplete: envInt('LIMIT_AUTOCOMPLETE_PER_DAY', 4000),
   photo       : envInt('LIMIT_PHOTO_PER_DAY',        4000),
@@ -174,13 +174,7 @@ const ALLOW_NEARBY_NEXT_PAGE = process.env.ALLOW_NEARBY_NEXT_PAGE === '1';
 const ALLOW_SMALL_PHOTOS = process.env.ALLOW_SMALL_PHOTOS === '1';
 
 const stats = { startedAt: new Date().toISOString(), hit: {}, miss: {}, skip: {}, upstream: {}, blocked: {} };
-const daily = { date: '', counts: {} };
 const ipWindows = new Map();
-
-/** 日本時間の日付（YYYY-MM-DD） */
-function jstDate() {
-  return new Date(Date.now() + 9 * 60 * 60 * 1000).toISOString().slice(0, 10);
-}
 
 function clientIp(req) {
   const xff = req.headers['x-forwarded-for'];
@@ -201,13 +195,8 @@ function allowUpstream(kind, ip) {
     return { ok: false, reason: 'monthly_limit' };
   }
 
-  const today = jstDate();
-  if (daily.date !== today) {
-    daily.date = today;
-    daily.counts = {};
-  }
   const dailyMax = DAILY_LIMIT[kind];
-  if (dailyMax && (daily.counts[kind] || 0) >= dailyMax) {
+  if (dailyMax && dailyUsage.count(kind) >= dailyMax) {
     inc(stats.blocked, `${kind}:daily`);
     return { ok: false, reason: 'daily_limit' };
   }
@@ -226,10 +215,10 @@ function allowUpstream(kind, ip) {
     }
     w.count++;
   }
-  daily.counts[kind] = (daily.counts[kind] || 0) + 1;
+  dailyUsage.tryConsume(kind, dailyMax);
   usage.tryConsume(kind, monthlyMax);
   inc(stats.upstream, kind);
-  console.log(`[upstream] ${kind} (today=${daily.counts[kind]}, month=${usage.count(kind)}/${monthlyMax || '無制限'})`);
+  console.log(`[upstream] ${kind} (today=${dailyUsage.count(kind)}, month=${usage.count(kind)}/${monthlyMax || '無制限'})`);
   return { ok: true };
 }
 
@@ -305,7 +294,10 @@ const storage = {
 
 // 月間の使用回数（再起動をまたいで残す）
 const usage = createMonthlyUsage({ file: path.join(DATA_DIR, 'usage_month.json'), tz: MONTH_TZ });
+// 1日の使用回数（再起動をまたいで残す。Azureは頻繁に再起動するため、メモリだけだと上限が効かない）。日の区切りは日本時間
+const dailyUsage = createDailyUsage({ file: path.join(DATA_DIR, 'usage_day.json') });
 console.log(`[limits] monthly=${JSON.stringify(MONTHLY_LIMIT)} tz=${MONTH_TZ} used=${JSON.stringify(usage.snapshot())} `
+  + `daily=${JSON.stringify(DAILY_LIMIT)} usedToday=${JSON.stringify(dailyUsage.snapshot())} `
   + `nextPage=${ALLOW_NEARBY_NEXT_PAGE} smallPhotos=${ALLOW_SMALL_PHOTOS}`);
 
 // ─────────────────────────────────────────
@@ -1058,7 +1050,7 @@ app.get('/cache/stats', (req, res) => {
   res.json({
     count: cache.size,
     stats,
-    today: { date: daily.date, upstream: daily.counts, limits: DAILY_LIMIT },
+    today: { ...dailyUsage.snapshot(), limits: DAILY_LIMIT },
     monthly: { ...usage.snapshot(), limits: MONTHLY_LIMIT, timezone: MONTH_TZ },
     storage,
     entries,

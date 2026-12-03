@@ -14,19 +14,32 @@ function monthKey(nowMs, tz) {
   return `${year}-${month}`;
 }
 
+/** 指定したタイムゾーンの暦で、日（YYYY-MM-DD）を返す */
+function dayKey(nowMs, tz) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: tz,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date(nowMs));
+  const get = type => parts.find(p => p.type === type).value;
+  return `${get('year')}-${get('month')}-${get('day')}`;
+}
+
 /**
- * Googleへ問い合わせた回数を月ごとに数える。
+ * Googleへ問い合わせた回数を、期間（月・日）ごとに数える。
  * 再起動をまたいで数えるため、増えるたびにファイルへ保存する（Azureは頻繁に再起動する）。
- * Googleの月間無料枠に収めるための歯止めなので、月の区切りはGoogleの請求と同じ暦（既定: 太平洋時間）にそろえる。
+ * keyOf は現在時刻から期間の名前（例: 2026-12・2026-12-04）を返す。名前が変わると0から数え直す。
+ * keyField は、ファイルと snapshot() に使う期間の名前の項目名（月: month、日: date）。
  */
-function createMonthlyUsage({ file, tz, now = Date.now }) {
-  const state = { month: '', counts: {} };
+function createPeriodUsage({ file, keyOf, keyField, now = Date.now }) {
+  const state = { key: '', counts: {} };
 
   function load() {
     try {
       const d = JSON.parse(fs.readFileSync(file, 'utf8'));
-      if (d && typeof d.month === 'string' && d.counts && typeof d.counts === 'object') {
-        state.month = d.month;
+      if (d && typeof d[keyField] === 'string' && d.counts && typeof d.counts === 'object') {
+        state.key = d[keyField];
         state.counts = d.counts;
       }
     } catch (_) {
@@ -35,9 +48,9 @@ function createMonthlyUsage({ file, tz, now = Date.now }) {
   }
 
   function rollover() {
-    const current = monthKey(now(), tz);
-    if (state.month !== current) {
-      state.month = current;
+    const current = keyOf(now());
+    if (state.key !== current) {
+      state.key = current;
       state.counts = {};
     }
   }
@@ -45,7 +58,7 @@ function createMonthlyUsage({ file, tz, now = Date.now }) {
   function persist() {
     try {
       const tmp = `${file}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(state));
+      fs.writeFileSync(tmp, JSON.stringify({ [keyField]: state.key, counts: state.counts }));
       fs.renameSync(tmp, file);
     } catch (e) {
       console.error('usage persist error:', e.message);
@@ -69,11 +82,24 @@ function createMonthlyUsage({ file, tz, now = Date.now }) {
 
   function snapshot() {
     rollover();
-    return { month: state.month, counts: { ...state.counts } };
+    return { [keyField]: state.key, counts: { ...state.counts } };
   }
 
   load();
   return { count, tryConsume, snapshot };
 }
 
-module.exports = { monthKey, createMonthlyUsage };
+/**
+ * 月ごとの回数。Googleの月間無料枠に収めるための歯止めなので、
+ * 月の区切りはGoogleの請求と同じ暦（既定: 太平洋時間）にそろえる。
+ */
+function createMonthlyUsage({ file, tz, now = Date.now }) {
+  return createPeriodUsage({ file, keyOf: ms => monthKey(ms, tz), keyField: 'month', now });
+}
+
+/** 日ごとの回数。日の区切りは tz の暦（既定: 日本時間） */
+function createDailyUsage({ file, tz = 'Asia/Tokyo', now = Date.now }) {
+  return createPeriodUsage({ file, keyOf: ms => dayKey(ms, tz), keyField: 'date', now });
+}
+
+module.exports = { monthKey, dayKey, createMonthlyUsage, createDailyUsage };
