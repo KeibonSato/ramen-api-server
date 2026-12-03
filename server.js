@@ -11,6 +11,7 @@ const swaggerUi  = require('swagger-ui-express');
 const YAML       = require('yamljs');
 const { normalizeTabelogUrl, pickTabelogUrl } = require('./tabelog');
 const { createMonthlyUsage, createDailyUsage } = require('./usage');
+const { createEntitlementChecker } = require('./entitlement');
 
 const gzipAsync = promisify(zlib.gzip);
 
@@ -168,6 +169,15 @@ const MONTHLY_LIMIT = {
 // 月の区切りはGoogleの請求の暦（太平洋時間）にそろえる
 const MONTH_TZ = process.env.LIMIT_MONTH_TZ || 'America/Los_Angeles';
 
+// プレミアム会員（RevenueCatのサブスク有効）の周辺検索の上限。
+//  ・1日の上限は適用しない（無料ユーザーは1日 LIMIT_NEARBY_PER_DAY 回まで）
+//  ・1人あたりの月間上限と、全体の月間の天井（Googleの無料枠を超えた分の費用を、この天井までに抑える）を設ける。0で無効
+//  ・無料ユーザーの月間上限（LIMIT_NEARBY_PER_MONTH）は、全体の回数が届いた時点で効く（プレミアムの検索も同じ回数に数える）
+const PREMIUM = {
+  nearbyPerUserMonth: envInt('PREMIUM_NEARBY_PER_USER_MONTH', 100),
+  nearbyMonthlyCeiling: envInt('PREMIUM_NEARBY_CEILING_PER_MONTH', 5000),
+};
+
 // 費用削減のため、周辺検索の2ページ目と、一覧用の小さい写真（幅100以下）は出さない。
 // 元に戻すときはAzureのアプリ設定で 1 にする（再デプロイ不要）。
 const ALLOW_NEARBY_NEXT_PAGE = process.env.ALLOW_NEARBY_NEXT_PAGE === '1';
@@ -186,16 +196,28 @@ function clientIp(req) {
   return ip;
 }
 
-/** Googleへ問い合わせてよいか判定し、許可する場合は回数を加算する */
-function allowUpstream(kind, ip) {
+/**
+ * Googleへ問い合わせてよいか判定し、許可する場合は回数を加算する。
+ * premiumUser は、プレミアム会員と確認できたユーザーID（周辺検索だけに効く。無料・不明ならnull）
+ */
+function allowUpstream(kind, ip, premiumUser = null) {
+  const premium = kind === 'nearby' && premiumUser ? premiumUser : null;
+
   // 月間上限（再起動をまたいで数える）。無料枠を超えると課金されるため、最初に判定する
-  const monthlyMax = MONTHLY_LIMIT[kind];
+  const monthlyMax = premium ? PREMIUM.nearbyMonthlyCeiling : MONTHLY_LIMIT[kind];
   if (monthlyMax && usage.count(kind) >= monthlyMax) {
     inc(stats.blocked, `${kind}:monthly`);
     return { ok: false, reason: 'monthly_limit' };
   }
+  // プレミアム会員1人あたりの月間上限。アプリには、月間の上限と同じ理由（monthly_limit）で返す
+  const userMax = premium ? PREMIUM.nearbyPerUserMonth : 0;
+  if (userMax && premiumUserUsage.count(premium) >= userMax) {
+    inc(stats.blocked, `${kind}:premium_user_monthly`);
+    return { ok: false, reason: 'monthly_limit' };
+  }
 
-  const dailyMax = DAILY_LIMIT[kind];
+  // プレミアム会員には、1日の上限を適用しない
+  const dailyMax = premium ? 0 : DAILY_LIMIT[kind];
   if (dailyMax && dailyUsage.count(kind) >= dailyMax) {
     inc(stats.blocked, `${kind}:daily`);
     return { ok: false, reason: 'daily_limit' };
@@ -217,8 +239,9 @@ function allowUpstream(kind, ip) {
   }
   dailyUsage.tryConsume(kind, dailyMax);
   usage.tryConsume(kind, monthlyMax);
-  inc(stats.upstream, kind);
-  console.log(`[upstream] ${kind} (today=${dailyUsage.count(kind)}, month=${usage.count(kind)}/${monthlyMax || '無制限'})`);
+  if (premium) premiumUserUsage.tryConsume(premium, userMax);
+  inc(stats.upstream, premium ? `${kind}:premium` : kind);
+  console.log(`[upstream] ${kind}${premium ? ' premium' : ''} (today=${dailyUsage.count(kind)}, month=${usage.count(kind)}/${monthlyMax || '無制限'})`);
   return { ok: true };
 }
 
@@ -296,6 +319,22 @@ const storage = {
 const usage = createMonthlyUsage({ file: path.join(DATA_DIR, 'usage_month.json'), tz: MONTH_TZ });
 // 1日の使用回数（再起動をまたいで残す。Azureは頻繁に再起動するため、メモリだけだと上限が効かない）。日の区切りは日本時間
 const dailyUsage = createDailyUsage({ file: path.join(DATA_DIR, 'usage_day.json') });
+// プレミアム会員ごとの月間の周辺検索回数（ユーザーIDごと。RevenueCatの匿名ID）
+const premiumUserUsage = createMonthlyUsage({ file: path.join(DATA_DIR, 'usage_premium_users.json'), tz: MONTH_TZ });
+// プレミアム会員の確認（秘密鍵 REVENUECAT_SECRET_KEY をAzureのアプリ設定に入れたときだけ有効）
+const entitlements = createEntitlementChecker({
+  secretKey: process.env.REVENUECAT_SECRET_KEY,
+  entitlementId: process.env.REVENUECAT_ENTITLEMENT || 'premium',
+  onError: e => console.error('[premium] 確認に失敗（無料扱い）:', e.message),
+});
+console.log(`[premium] enabled=${entitlements.enabled} perUserMonth=${PREMIUM.nearbyPerUserMonth} ceiling=${PREMIUM.nearbyMonthlyCeiling}`);
+
+/** リクエストのヘッダー x-rc-user のユーザーがプレミアム会員なら、そのIDを返す（そうでなければnull）。キャッシュ済みの検索では呼ばない */
+async function premiumUserOf(req, ip) {
+  const id = req.get('x-rc-user');
+  if (!id) return null;
+  return (await entitlements.isPremium(id, ip)) ? id : null;
+}
 console.log(`[limits] monthly=${JSON.stringify(MONTHLY_LIMIT)} tz=${MONTH_TZ} used=${JSON.stringify(usage.snapshot())} `
   + `daily=${JSON.stringify(DAILY_LIMIT)} usedToday=${JSON.stringify(dailyUsage.snapshot())} `
   + `nextPage=${ALLOW_NEARBY_NEXT_PAGE} smallPhotos=${ALLOW_SMALL_PHOTOS}`);
@@ -690,8 +729,9 @@ async function handleNearbyNextPage(req, res, token) {
   inc(stats.miss, 'nearby:p2');
   const ip = clientIp(req);
   try {
+    const premiumUser = await premiumUserOf(req, ip);
     const result = await dedupe(`nearby:p2:${token}`, async () => {
-      const gate = allowUpstream('nearby', ip);
+      const gate = allowUpstream('nearby', ip, premiumUser);
       if (!gate.ok) return { blocked: gate.reason };
       return placesFetch(`/nearbysearch/json?${new URLSearchParams({ pagetoken: token }).toString()}`);
     });
@@ -758,8 +798,10 @@ app.get('/places/nearbysearch', async (req, res) => {
   const ip = clientIp(req);
   const qs = new URLSearchParams(params).toString();
   try {
+    // 同時に同じ検索が来た場合、判定は最初のリクエストのユーザーで行い、結果は共有される
+    const premiumUser = await premiumUserOf(req, ip);
     const result = await dedupe(cacheKey, async () => {
-      const gate = allowUpstream('nearby', ip);
+      const gate = allowUpstream('nearby', ip, premiumUser);
       if (!gate.ok) return { blocked: gate.reason };
       return placesFetch(`/nearbysearch/json?${qs}`);
     });
@@ -1052,6 +1094,12 @@ app.get('/cache/stats', (req, res) => {
     stats,
     today: { ...dailyUsage.snapshot(), limits: DAILY_LIMIT },
     monthly: { ...usage.snapshot(), limits: MONTHLY_LIMIT, timezone: MONTH_TZ },
+    premium: {
+      enabled: entitlements.enabled,
+      limits: PREMIUM,
+      users: Object.keys(premiumUserUsage.snapshot().counts).length, // 今月、周辺検索でGoogleを使ったプレミアム会員の数
+      lookups: entitlements.stats,
+    },
     storage,
     entries,
   });
@@ -1060,6 +1108,11 @@ app.get('/cache/stats', (req, res) => {
 // ─────────────────────────────────────────
 //  起動
 // ─────────────────────────────────────────
-app.listen(PORT, () => {
-  console.log(`ramen-api-server listening on port ${PORT}`);
-});
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`ramen-api-server listening on port ${PORT}`);
+  });
+} else {
+  // テストから読み込んだときは、ポートを開かずに内部の関数だけ渡す
+  module.exports = { allowUpstream, usage, dailyUsage, premiumUserUsage, entitlements, stats, PREMIUM };
+}
