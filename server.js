@@ -375,18 +375,43 @@ function fetchWithRedirect(url, depth = 0) {
   });
 }
 
+// 失敗として記録しない body.status
+const PLACES_OK_STATUSES = new Set(['OK', 'ZERO_RESULTS']);
+// error_message に含まれていたら伏せる、ユーザーの入力にあたるパラメータ
+const PLACES_USER_PARAMS = ['input', 'keyword', 'location', 'pagetoken', 'sessiontoken', 'components'];
+
+/** Googleの失敗応答を記録する。APIキー・URL・ユーザーの入力文字列は出さない */
+function logGoogleError(op, httpStatus, body = {}, hidden = []) {
+  let message = typeof body.error_message === 'string' ? body.error_message : '';
+  message = message.replace(/https?:\/\/\S+/g, '[url]').replace(/key=[^&\s]+/g, 'key=[hidden]');
+  for (const secret of [process.env.GOOGLE_PLACES_API_KEY, ...hidden]) {
+    // 1文字だけの入力は、置き換えると文章が読めなくなるため対象にしない
+    if (secret && secret.length >= 2) message = message.split(secret).join('[hidden]');
+  }
+  message = message.replace(/\s+/g, ' ').slice(0, 300);
+  console.warn(`[google-error] op=${op} http=${httpStatus} status=${body.status || '-'} error_message=${message || '-'}`);
+}
+
 function placesFetch(path) {
+  const [endpoint, query] = path.split('?');
+  const op = endpoint.split('/')[1]; // nearbysearch / details / autocomplete
+  const params = new URLSearchParams(query);
+  const hidden = PLACES_USER_PARAMS.map(name => params.get(name));
+
   return new Promise((resolve, reject) => {
     const url = PLACES_BASE + path + '&key=' + encodeURIComponent(process.env.GOOGLE_PLACES_API_KEY || '');
     https.get(url, (res) => {
       let raw = '';
       res.on('data', chunk => raw += chunk);
       res.on('end', () => {
+        let body = {};
         try {
-          resolve({ status: res.statusCode, body: JSON.parse(raw) });
-        } catch (e) {
-          resolve({ status: res.statusCode, body: {} });
+          body = JSON.parse(raw) || {};
+        } catch (e) { /* JSONでない応答は空として扱う */ }
+        if (res.statusCode !== 200 || !PLACES_OK_STATUSES.has(body.status)) {
+          logGoogleError(op, res.statusCode, body, hidden);
         }
+        resolve({ status: res.statusCode, body });
       });
     }).on('error', reject);
   });
@@ -827,6 +852,15 @@ app.get('/places/nearbysearch', async (req, res) => {
 // それ以外のフィールド（rating / opening_hours など課金の高いもの）の要求は無視する。
 const STANDARD_DETAIL_FIELDS = 'place_id,name,formatted_address,photos,geometry';
 
+const PLACE_ID_PATTERN = /^[A-Za-z0-9_-]{10,400}$/;
+
+/** 店舗詳細のキャッシュキー。日本語は既存のキャッシュ（言語なし）とキーの形式を合わせる */
+function detailsCacheKey(placeId, language = 'ja') {
+  return language === 'ja'
+    ? `places:details:${placeId}:${STANDARD_DETAIL_FIELDS}`
+    : `places:details:${placeId}:${STANDARD_DETAIL_FIELDS}:${language}`;
+}
+
 /**
  * 店舗詳細取得（30日キャッシュ）
  * GET /places/details?place_id=XXX&fields=place_id,name,...&language=ja
@@ -837,16 +871,13 @@ app.get('/places/details', async (req, res) => {
 
   const placeId = typeof req.query.place_id === 'string' ? req.query.place_id : '';
   if (!placeId) return res.status(400).json({ error: 'place_id is required' });
-  if (!/^[A-Za-z0-9_-]{10,400}$/.test(placeId)) return res.status(400).json({ error: 'place_id is invalid' });
+  if (!PLACE_ID_PATTERN.test(placeId)) return res.status(400).json({ error: 'place_id is invalid' });
 
   const language = typeof req.query.language === 'string' && /^[A-Za-z-]{2,10}$/.test(req.query.language)
     ? req.query.language
     : 'ja';
 
-  // 既存のキャッシュ（standardフィールド・日本語）とキーの形式を合わせて、永続化済みデータをそのまま使う
-  const cacheKey = language === 'ja'
-    ? `places:details:${placeId}:${STANDARD_DETAIL_FIELDS}`
-    : `places:details:${placeId}:${STANDARD_DETAIL_FIELDS}:${language}`;
+  const cacheKey = detailsCacheKey(placeId, language);
 
   const cached = cacheGet(cacheKey);
   if (cached) {
@@ -936,12 +967,89 @@ function normalizePhotoWidth(value) {
   return PHOTO_WIDTHS.find(w => n <= w) || 1600;
 }
 
+// ファイル名は255バイトまで。長い photo_reference はそのままでは保存できないため、ハッシュにする
+// （幅と、書き込み用の一時ファイル名の分を引いた長さ）
+const PHOTO_NAME_MAX = 220;
+
+function photoCacheFile(reference, width) {
+  const safe = reference.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const name = safe.length <= PHOTO_NAME_MAX
+    ? safe
+    : `sha256_${crypto.createHash('sha256').update(reference).digest('hex')}`;
+  return path.join(PHOTO_CACHE_DIR, `${name}_${width}`);
+}
+
+const isPhoto = result => result.statusCode === 200 && result.data.length > 0;
+
+/** Googleから写真を1回取得する。回数の上限に達していれば、取得せず { blocked } を返す */
+async function fetchPhoto(op, reference, width, ip) {
+  const gate = allowUpstream('photo', ip);
+  if (!gate.ok) return { blocked: gate.reason };
+  const key = encodeURIComponent(process.env.GOOGLE_PLACES_API_KEY || '');
+  const url = `${PLACES_BASE}/photo?photo_reference=${encodeURIComponent(reference)}&maxwidth=${width}&key=${key}`;
+  const result = await fetchWithRedirect(url);
+  if (!isPhoto(result)) logGoogleError(op, result.statusCode);
+  return result;
+}
+
+// 取り直す前の photo_reference が何枚目だったか。詳細キャッシュを上書きした後も順番が分かるように残す
+const STALE_PHOTO_INDEX_MAX = 5000;
+const stalePhotoIndex = new Map();
+
+function cachedPhotos(placeId) {
+  const entry = cache.get(detailsCacheKey(placeId)); // 順番を知るだけなので、期限切れでも使う
+  return entry?.data?.result?.photos || [];
+}
+
+function rememberPhotoIndex(placeId) {
+  cachedPhotos(placeId).forEach((photo, index) => {
+    stalePhotoIndex.set(`${placeId} ${photo.photo_reference}`, index);
+  });
+  for (const key of stalePhotoIndex.keys()) {
+    if (stalePhotoIndex.size <= STALE_PHOTO_INDEX_MAX) break;
+    stalePhotoIndex.delete(key);
+  }
+}
+
+/** 古い参照が何枚目だったかを返す。分からなければ0（1枚目） */
+function photoIndexOf(placeId, reference) {
+  const index = cachedPhotos(placeId).findIndex(p => p.photo_reference === reference);
+  return index >= 0 ? index : (stalePhotoIndex.get(`${placeId} ${reference}`) ?? 0);
+}
+
+/** 店舗詳細をキャッシュを使わずに取り直し、キャッシュを更新する。同じ店の取り直しが重なったら1回にまとめる */
+function refreshDetails(placeId, ip) {
+  return dedupe(`details:refresh:${placeId}`, async () => {
+    const gate = allowUpstream('details', ip);
+    if (!gate.ok) return { blocked: gate.reason };
+    const qs = new URLSearchParams({ place_id: placeId, fields: STANDARD_DETAIL_FIELDS, language: 'ja' }).toString();
+    const { status, body } = await placesFetch(`/details/json?${qs}`);
+    if (status !== 200 || body.status !== 'OK') return { photos: [] };
+    rememberPhotoIndex(placeId); // 上書きする前に、古い順番を残す
+    cacheSet(detailsCacheKey(placeId), body, CACHE_TTL_MS.placesDetails);
+    schedulePersist('places:details:');
+    return { photos: body.result?.photos || [] };
+  });
+}
+
+/** 写真が400のとき、新しい photo_reference で1回だけ取り直す。取り直せないときは null */
+async function retryPhoto(placeId, oldReference, width, ip) {
+  const details = await refreshDetails(placeId, ip);
+  if (details.blocked) return details;
+  const photo = details.photos[photoIndexOf(placeId, oldReference)] || details.photos[0];
+  const reference = photo?.photo_reference;
+  if (!reference || reference === oldReference) return null;
+  const result = await fetchPhoto('photo_retry', reference, width, ip);
+  return { ...result, reference };
+}
+
 /**
  * 店舗写真（ファイルキャッシュ付き・90日TTL）
- * GET /places/photo?photo_reference=XXX&maxwidth=400
+ * GET /places/photo?photo_reference=XXX&maxwidth=400&place_id=YYY
  *
  * キャッシュHIT: /home/photo_cache/ からファイルを直接返す
  * キャッシュMISS: Google Places Photo APIから取得しファイル保存後に返す
+ * place_id（任意）: Googleが400を返したとき（photo_reference の期限切れ）に、店舗詳細を取り直して1回だけ再試行する
  */
 app.get('/places/photo', async (req, res) => {
   const photo_reference = typeof req.query.photo_reference === 'string' ? req.query.photo_reference : '';
@@ -949,12 +1057,13 @@ app.get('/places/photo', async (req, res) => {
   if (photo_reference.length < 20 || photo_reference.length > 2000) {
     return res.status(400).json({ error: 'photo_reference is invalid' });
   }
+  const placeId = typeof req.query.place_id === 'string' ? req.query.place_id : '';
+  if (placeId && !PLACE_ID_PATTERN.test(placeId)) return res.status(400).json({ error: 'place_id is invalid' });
 
   const apiKey = process.env.GOOGLE_PLACES_API_KEY;
   if (!apiKey) return res.status(503).json({ error: 'GOOGLE_PLACES_API_KEY is not configured on server' });
 
-  // ファイル名: photo_reference の記号をアンダースコアに変換して安全なパスにする
-  const mw       = String(normalizePhotoWidth(req.query.maxwidth));
+  const mw = String(normalizePhotoWidth(req.query.maxwidth));
 
   // 一覧のサムネ用の小さい写真（幅100以下）は出さない。写真は詳細画面だけで表示する（Googleの写真は費用が大きい）。
   // アプリは取得に失敗すると、丼のアイコンに切り替える。
@@ -963,8 +1072,7 @@ app.get('/places/photo', async (req, res) => {
     return res.status(404).json({ error: 'small_photo_disabled' });
   }
 
-  const safeRef  = photo_reference.replace(/[^a-zA-Z0-9_-]/g, '_');
-  const cacheFile = path.join(PHOTO_CACHE_DIR, `${safeRef}_${mw}`);
+  const cacheFile = photoCacheFile(photo_reference, mw);
 
   // キャッシュHIT確認（ファイルのmtimeで90日TTLを判定）
   try {
@@ -980,21 +1088,26 @@ app.get('/places/photo', async (req, res) => {
   const ip = clientIp(req);
 
   // キャッシュMISS: Googleから取得（リダイレクト追跡）。同じ写真を同時に何件要求されても取得は1回だけ
-  const googleUrl = `${PLACES_BASE}/photo?photo_reference=${encodeURIComponent(photo_reference)}&maxwidth=${mw}&key=${apiKey}`;
   try {
-    const result = await dedupe(`photo:${cacheFile}`, async () => {
-      const gate = allowUpstream('photo', ip);
-      if (!gate.ok) return { blocked: gate.reason };
-      const fetched = await fetchWithRedirect(googleUrl);
-      if (fetched.statusCode === 200 && fetched.data.length > 0) {
-        try { await writeFileAtomic(cacheFile, fetched.data); } catch (_) { /* ディスク書き込み失敗は無視 */ }
+    const result = await dedupe(`photo:${cacheFile}:${placeId}`, async () => {
+      let fetched = await fetchPhoto('photo', photo_reference, mw, ip);
+      if (fetched.statusCode === 400 && placeId) {
+        fetched = (await retryPhoto(placeId, photo_reference, mw, ip)) || fetched;
+      }
+      if (!fetched.blocked && isPhoto(fetched)) {
+        // 古い参照の名前でも保存する（周辺検索のキャッシュに古い参照が残り、同じ400が繰り返されるため）
+        const files = new Set([cacheFile]);
+        if (fetched.reference) files.add(photoCacheFile(fetched.reference, mw));
+        for (const file of files) {
+          try { await writeFileAtomic(file, fetched.data); } catch (_) { /* ディスク書き込み失敗は無視 */ }
+        }
       }
       return fetched;
     });
     if (result.blocked) return sendLimited(res, result.blocked);
 
     const { statusCode, contentType, data } = result;
-    if (statusCode === 200 && data.length > 0) {
+    if (isPhoto(result)) {
       return res.set('X-Cache', 'MISS').set('Content-Type', contentType).set('Cache-Control', PHOTO_CACHE_CONTROL).send(data);
     }
     return res.status(statusCode).send(data);
@@ -1114,5 +1227,5 @@ if (require.main === module) {
   });
 } else {
   // テストから読み込んだときは、ポートを開かずに内部の関数だけ渡す
-  module.exports = { allowUpstream, usage, dailyUsage, premiumUserUsage, entitlements, stats, PREMIUM };
+  module.exports = { app, allowUpstream, usage, dailyUsage, premiumUserUsage, entitlements, stats, PREMIUM };
 }
