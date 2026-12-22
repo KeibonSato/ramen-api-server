@@ -234,6 +234,14 @@ paths:
           schema:
             type: integer
             default: 400
+        - name: place_id
+          in: query
+          required: false
+          description: |
+            この写真の店舗ID。指定すると、Google が 400 を返したとき（photo_reference の期限切れ）に、
+            店舗詳細を取り直して1回だけ再試行する（店舗詳細と写真の回数上限に数える）。
+          schema:
+            type: string
       responses:
         '302':
           description: Google の写真URLへリダイレクト
